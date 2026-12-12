@@ -1,0 +1,22 @@
+/dts-v1/;
+/plugin/;
+
+&{/gpu-opp-table} {
+	opp-550000000 {
+		opp-hz = /bits/ 64 <550000000>;
+		opp-microvolt = <1150000>;
+		status = "okay";
+	};
+
+	opp-600000000 {
+		opp-hz = /bits/ 64 <600000000>;
+		opp-microvolt = <1150000>;
+		status = "okay";
+	};
+
+	opp-650000000 {
+		opp-hz = /bits/ 64 <650000000>;
+		opp-microvolt = <1150000>;
+		status = "okay";
+	};
+};

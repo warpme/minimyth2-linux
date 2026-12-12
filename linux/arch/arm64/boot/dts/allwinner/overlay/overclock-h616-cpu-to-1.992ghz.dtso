@@ -1,0 +1,35 @@
+/dts-v1/;
+/plugin/;
+
+&{/opp-table-cpu} {
+	opp-1512000000 {
+		opp-microvolt = <1120000>;
+		opp-supported-hw = <0x3f>;
+		status = "okay";
+	};
+
+	opp-1608000000 {
+		opp-microvolt = <1120000>;
+		status = "okay";
+	};
+
+	opp-1704000000 {
+		opp-microvolt = <1160000>;
+		status = "okay";
+	};
+
+	opp-1800000000 {
+		opp-microvolt = <1200000>;
+		status = "okay";
+	};
+
+	opp-1896000000 {
+		opp-microvolt = <1200000>;
+		status = "okay";
+	};
+
+	opp-1992000000 {
+		opp-microvolt = <1200000>;
+		status = "okay";
+	};
+};

@@ -1,0 +1,17 @@
+config AIC_SDIO_WLAN_SUPPORT
+	bool "AIC 8800 SDIO wireless Support"
+	default n
+	help
+	  This is support for aic 8800 wireless chip with SDIO interface.
+
+config AIC_FW_PATH
+	depends on AIC_SDIO_WLAN_SUPPORT
+	string "Firmware & config file path"
+	default "/lib/firmware/aic8800_sdio"
+	help
+	  Path to the firmware & config file.
+
+if AIC_SDIO_WLAN_SUPPORT
+source "drivers/net/wireless/aic8800_sdio/aic8800_fdrv/Kconfig"
+source "drivers/net/wireless/aic8800_sdio/aic8800_btlpm/Kconfig"
+endif

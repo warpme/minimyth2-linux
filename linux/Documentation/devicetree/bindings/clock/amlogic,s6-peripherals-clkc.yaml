@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+# Copyright (C) 2019 Amlogic, Inc. All rights reserved
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/amlogic,s6-peripherals-clkc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic S6 Peripherals Clock Controller
+
+maintainers:
+  - Piotr Oniszczuk <piotr.oniszczuk@gmail.com>
+
+properties:
+  compatible:
+    const: amlogic,s6-peripherals-clkc
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: input oscillator
+      - description: input fixed pll div2
+      - description: input fixed pll div2p5
+      - description: input fixed pll div3
+      - description: input fixed pll div4
+      - description: input fixed pll div5
+      - description: input fixed pll div7
+      - description: input gp1 pll
+      - description: input gp2 pll
+      - description: input sys clk
+      - description: input axi clk
+      - description: input gp0 pll
+      - description: input hifi pll
+      - description: input hifi1 pll
+
+  clock-names:
+    items:
+      - const: xtal
+      - const: fclk_div2
+      - const: fclk_div2p5
+      - const: fclk_div3
+      - const: fclk_div4
+      - const: fclk_div5
+      - const: fclk_div7
+      - const: gp1_pll
+      - const: gp2_pll
+      - const: sys_clk
+      - const: axi_clk
+      - const: gp0_pll
+      - const: hifi_pll
+      - const: hifi1_pll
+
+  "#clock-cells":
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - clock-names
+  - "#clock-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,s6-pll-clkc.h>
+    #include <dt-bindings/clock/amlogic,s6-scmi-clkc.h>
+
+    clock-controller@fe000000 {
+      compatible = "amlogic,s6-peripherals-clkc";
+      reg = <0xfe000000 0x4a0>;
+      clocks = <&xtal>,
+               <&clkc_pll CLKID_FCLK_DIV2>,
+               <&clkc_pll CLKID_FCLK_DIV2P5>,
+               <&clkc_pll CLKID_FCLK_DIV3>,
+               <&clkc_pll CLKID_FCLK_DIV4>,
+               <&clkc_pll CLKID_FCLK_DIV5>,
+               <&clkc_pll CLKID_FCLK_DIV7>,
+               <&scmi_clk CLKID_GP1_PLL>,
+               <&scmi_clk CLKID_GP2_PLL>,
+               <&scmi_clk CLKID_SYS_CLK>,
+               <&scmi_clk CLKID_AXI_CLK>,
+               <&clkc_pll CLKID_GP0_PLL>,
+               <&clkc_pll CLKID_HIFI_PLL>,
+               <&clkc_pll CLKID_HIFI1_PLL>;
+      clock-names = "xtal", "fclk_div2", "fclk_div2p5", "fclk_div3",
+                    "fclk_div4", "fclk_div5", "fclk_div7", "gp1_pll",
+                    "gp2_pll", "sys_clk", "axi_clk", "gp0_pll", "hifi_pll",
+                    "hifi1_pll";
+      #clock-cells = <1>;
+    };
