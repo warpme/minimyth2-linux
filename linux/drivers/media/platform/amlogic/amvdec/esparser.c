@@ -8,6 +8,7 @@
 
 #include <linux/init.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/cleanup.h>
 #include <linux/ioctl.h>
 #include <linux/list.h>
@@ -335,7 +336,12 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
 	struct amvdec_core *core = sess->core;
 	u32 payload_size = vb2_get_plane_payload(vb, 0);
 	u32 original_payload_size = payload_size;
-	dma_addr_t phy = vb2_dma_contig_plane_dma_addr(vb, 0);
+	/* Only a dma-contig OUTPUT buffer has a DMA address; the vmalloc
+	 * OUTPUT queue (S4 HEVC, VP9, AV1) has no cookie. phy is set again below
+	 * before the hardware ESPARSER uses it.
+	 */
+	dma_addr_t phy = vb->vb2_queue->mem_ops == &vb2_dma_contig_memops ?
+			 vb2_dma_contig_plane_dma_addr(vb, 0) : 0;
 	struct amvdec_feed_scratch *f = &sess->feed;
 	struct v4l2_ctrl_vp9_frame *vp9_frame_ptr = NULL;
 	const struct v4l2_ctrl_h264_sps *h264_sps;
@@ -1040,16 +1046,29 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
 		void *new_data;
 		dma_addr_t new_phy;
 
-		new_data = dma_alloc_coherent(core->dev, needed, &new_phy,
-					      GFP_KERNEL);
+		/* S4 (no hardware ESPARSER): only the CPU reads this buffer
+		 * (esparser_sw_write), so use cached memory instead of
+		 * a non-cacheable coherent mapping.
+		 */
+		if (amvdec_has_esparser(core)) {
+			new_data = dma_alloc_coherent(core->dev, needed, &new_phy,
+						      GFP_KERNEL);
+		} else {
+			new_data = kvmalloc(needed, GFP_KERNEL);
+			new_phy = 0;
+		}
 		if (!new_data) {
 			esparser_src_error(sess, vbuf);
 			return -ENOMEM;
 		}
-		if (sess->request_job.input_vaddr)
-			dma_free_coherent(core->dev, sess->request_job.input_size,
-					  sess->request_job.input_vaddr,
-					sess->request_job.input_paddr);
+		if (sess->request_job.input_vaddr) {
+			if (amvdec_has_esparser(core))
+				dma_free_coherent(core->dev, sess->request_job.input_size,
+						  sess->request_job.input_vaddr,
+						  sess->request_job.input_paddr);
+			else
+				kvfree(sess->request_job.input_vaddr);
+		}
 		sess->request_job.input_vaddr = new_data;
 		sess->request_job.input_paddr = new_phy;
 		sess->request_job.input_size = needed;

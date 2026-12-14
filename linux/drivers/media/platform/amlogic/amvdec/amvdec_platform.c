@@ -529,7 +529,9 @@ static const struct amvdec_format amvdec_formats_s4[] = {
 		.default_profile = V4L2_MPEG_VIDEO_VC1_PROFILE_ADVANCED,
 		.level_ctrl = V4L2_CID_MPEG_VIDEO_VC1_LEVEL,
 		.default_level = V4L2_MPEG_VIDEO_VC1_LEVEL_3,
-		.profiles = BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_ADVANCED),
+		.profiles = BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_SIMPLE) |
+			    BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_MAIN) |
+			    BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_ADVANCED),
 		.max_level = V4L2_MPEG_VIDEO_VC1_LEVEL_3,
 		.min_buffers = 4,
 		.max_buffers = 24,
@@ -660,6 +662,7 @@ const struct amvdec_platform meson_amvdec_platform_t7 = {
 	.dos_canvas = true,
 	.av1_host_parser = true,
 	.av1_rpm_swap = true,
+	.vc1_advanced_only = true,
 };
 
 /*
@@ -678,6 +681,7 @@ const struct amvdec_platform meson_amvdec_platform_s6 = {
 	.av1_host_parser = true,
 	.av1_rpm_swap = true,
 	.dos_reg_s6 = true,
+	.vc1_advanced_only = true,
 };
 
 /*
@@ -697,6 +701,7 @@ const struct amvdec_platform meson_amvdec_platform_s7 = {
 	.dmc_hevc_mask = BIT(7),
 	.dos_canvas = true,
 	.av1_host_parser = true,
+	.vc1_advanced_only = true,
 };
 
 MODULE_FIRMWARE("amrisc/amrisc_vc1.bin");

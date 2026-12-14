@@ -15,6 +15,7 @@
 #include <linux/reset.h>
 #include <linux/mfd/syscon.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/interrupt.h>
 #include <linux/workqueue.h>
 #include <media/v4l2-ioctl.h>
@@ -23,6 +24,7 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/v4l2-dev.h>
 #include <media/videobuf2-dma-contig.h>
+#include <media/videobuf2-vmalloc.h>
 
 #include "amvdec.h"
 #include "hevc_regs.h"
@@ -208,6 +210,14 @@ static void vdec_job_watch(struct work_struct *work)
 			 READ_ONCE(sess->sequence_cap));
 		vdec_job_watch_stream(sess);
 		meson_amvdec_trace_dump(sess, "job watch");
+		if (running && sess->fmt_out->codec_ops->job_timeout &&
+		    mutex_trylock(&sess->lock)) {
+			bool handled = sess->fmt_out->codec_ops->job_timeout(sess);
+
+			mutex_unlock(&sess->lock);
+			if (handled)
+				schedule_work(&sess->esparser_queue_work);
+		}
 	}
 
 	if (READ_ONCE(sess->watch_on))
@@ -543,9 +553,12 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 			if (meson_amvdec_request_jobs(sess))
 				meson_amvdec_request_retire(sess, true);
 			if (sess->request_job.input_vaddr) {
-				dma_free_coherent(core->dev, sess->request_job.input_size,
-						  sess->request_job.input_vaddr,
-						  sess->request_job.input_paddr);
+				if (amvdec_has_esparser(core))
+					dma_free_coherent(core->dev, sess->request_job.input_size,
+							  sess->request_job.input_vaddr,
+							  sess->request_job.input_paddr);
+				else
+					kvfree(sess->request_job.input_vaddr);
 				sess->request_job.input_vaddr = NULL;
 				sess->request_job.input_size = 0;
 			}
@@ -779,6 +792,26 @@ static int vdec_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	return 0;
 }
 
+/*
+ * S4 has no hardware ESPARSER: HEVC, VP9 and AV1 OUTPUT buffers are only read
+ * by the CPU (copied into the VIFIFO), so give them cached vmalloc memory.
+ * Formats whose OUTPUT buffer is read by the hardware (MPEG-2, H.264
+ * direct) keep dma-contig. Callers guarantee the queue has no buffers
+ * (vb2_is_busy() in s_fmt, or a freshly opened session).
+ */
+static void vdec_update_src_mem_ops(struct amvdec_session *sess)
+{
+	struct vb2_queue *q = v4l2_m2m_get_src_vq(sess->m2m_ctx);
+
+	if (!amvdec_has_esparser(sess->core) &&
+	    (sess->fmt_out->pixfmt == V4L2_PIX_FMT_HEVC_SLICE ||
+	     sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9_FRAME ||
+	     sess->fmt_out->pixfmt == V4L2_PIX_FMT_AV1_FRAME))
+		q->mem_ops = &vb2_vmalloc_memops;
+	else
+		q->mem_ops = &vb2_dma_contig_memops;
+}
+
 static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct amvdec_session *sess = file_to_amvdec_session(file);
@@ -836,9 +869,18 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	sess->width = format.fmt.pix_mp.width;
 	sess->height = format.fmt.pix_mp.height;
 
-	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		sess->fmt_out = fmt_out;
-	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		vdec_update_src_mem_ops(sess);
+		/*
+		 * Default HEVC to AM21C (Amlogic FBC) so that userspace following
+		 * the G_FMT default (ffmpeg v4l2request) scans out compressed
+		 * frames for 8-bit too, instead of the NV12 double write.
+		 */
+		if (fmt_out->pixfmt == V4L2_PIX_FMT_HEVC_SLICE &&
+		    vdec_supports_pixfmt_cap(fmt_out, V4L2_PIX_FMT_AM21C))
+			sess->pixfmt_cap = V4L2_PIX_FMT_AM21C;
+	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		sess->pixfmt_cap = format.fmt.pix_mp.pixelformat;
 
 	return 0;
@@ -1081,8 +1123,20 @@ static const struct v4l2_ctrl_ops vdec_mpeg2_ctrl_ops = {
 	.try_ctrl = vdec_mpeg2_try_ctrl,
 };
 
+/* The profiles of @fmt this platform decodes */
+static u32 vdec_format_profiles(const struct amvdec_platform *platform,
+				const struct amvdec_format *fmt)
+{
+	if (platform->vc1_advanced_only &&
+	    fmt->pixfmt == V4L2_PIX_FMT_VC1_SLICE)
+		return fmt->profiles &
+		       BIT(V4L2_MPEG_VIDEO_VC1_PROFILE_ADVANCED);
+	return fmt->profiles;
+}
+
 static int vdec_vc1_try_ctrl(struct v4l2_ctrl *ctrl)
 {
+	const struct amvdec_core *core = vdec_ctrl_session(ctrl)->core;
 	const struct v4l2_ctrl_vc1_sequence *seq = ctrl->p_new.p_vc1_sequence;
 	const struct amvdec_format *fmt =
 		vdec_format_by_pixfmt(vdec_ctrl_session(ctrl)->core,
@@ -1094,7 +1148,7 @@ static int vdec_vc1_try_ctrl(struct v4l2_ctrl *ctrl)
 	if (ctrl->id != V4L2_CID_STATELESS_VC1_SEQUENCE)
 		return 0;
 	if (!fmt || seq->profile == V4L2_VC1_PROFILE_COMPLEX ||
-	    !(fmt->profiles & BIT(profile)) ||
+	    !(vdec_format_profiles(core->platform, fmt) & BIT(profile)) ||
 	    seq->max_coded_width > fmt->max_width ||
 	    seq->max_coded_height > fmt->max_height)
 		return -EINVAL;
@@ -1394,10 +1448,14 @@ static int vdec_init_ctrls(struct amvdec_session *sess)
 	for (unsigned int i = 0; i < sess->core->platform->num_formats; i++) {
 		const struct amvdec_format *fmt = &sess->core->platform->formats[i];
 
-		if (fmt->profile_ctrl)
+		if (fmt->profile_ctrl) {
+			u32 profiles = vdec_format_profiles(sess->core->platform,
+							    fmt);
+
 			v4l2_ctrl_new_std_menu(ctrl_handler, NULL, fmt->profile_ctrl,
-					       fls(fmt->profiles) - 1, ~fmt->profiles,
+					       fls(profiles) - 1, ~profiles,
 					       fmt->default_profile);
+		}
 		if (fmt->level_ctrl)
 			v4l2_ctrl_new_std_menu(ctrl_handler, NULL, fmt->level_ctrl,
 					       fmt->max_level, 0, fmt->default_level);
@@ -1441,6 +1499,7 @@ static int vdec_open(struct file *file)
 
 	sess->pixfmt_cap = formats[0].pixfmts_cap[0];
 	sess->fmt_out = &formats[0];
+	vdec_update_src_mem_ops(sess);
 	sess->width = 1280;
 	sess->height = 720;
 	sess->src_buffer_size = SZ_1M;

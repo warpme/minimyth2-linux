@@ -192,6 +192,7 @@ struct amvdec_codec_ops {
 	int (*stop)(struct amvdec_session *sess);
 	void (*pre_stop)(struct amvdec_session *sess);
 	void (*job_abort)(struct amvdec_session *sess);
+	bool (*job_timeout)(struct amvdec_session *sess);	/* recover: job watchdog */
 	int (*load_firmware)(struct amvdec_session *sess,
 			     const u8 *data, u32 len);
 	int (*load_extended_firmware)(struct amvdec_session *sess,

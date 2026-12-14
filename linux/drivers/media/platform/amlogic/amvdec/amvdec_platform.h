@@ -41,6 +41,9 @@ enum amvdec_revision {
  *		meson_amvdec_dos_reg()
  * @av1_rpm_swap: the AV1 microcode writes the RPM parameter block with the
  *		order of every group of four 16-bit words reversed (T7)
+ * @vc1_advanced_only: the VC-1 microcode does not decode the Simple and Main
+ *		profiles (WMV3) the way the driver feeds them: only the
+ *		Advanced profile is offered
  */
 struct amvdec_platform {
 	const struct amvdec_format *formats;
@@ -53,6 +56,7 @@ struct amvdec_platform {
 	u32 dmc_vdec_mask;
 	u32 dmc_hevc_mask;
 	bool dos_reg_s6;
+	bool vc1_advanced_only;
 };
 
 /* DMC port masks: G12A..SC2 defaults unless the platform overrides them */

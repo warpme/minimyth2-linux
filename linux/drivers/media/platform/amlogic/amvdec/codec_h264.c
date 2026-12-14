@@ -15,9 +15,17 @@
 #include "amvdec_helpers.h"
 #include "dos_regs.h"
 #include <linux/spinlock.h>
+#include <linux/interrupt.h>
 
 #include "codec_h264.h"
 #include "codec_h264_refs.h"
+
+/* Recover from a damaged picture (e.g. DVB/IPTV reception errors) instead of aborting the session. */
+static int h264_recover = 1;
+struct amvdec_session;
+static void codec_h264_multi_fail_picture(struct amvdec_session *sess, const char *why);
+module_param(h264_recover, int, 0644);
+MODULE_PARM_DESC(h264_recover, "H.264 damaged picture: 0=abort session, 1=return picture as ERROR and continue, 2=return partial picture as DONE and continue");
 #define SIZE_EXT_FW_MULTI	((20 + 16) * SZ_1K)
 #define SIZE_MULTI_FW_MIN	0x7000
 #define SIZE_MULTI_AUX	SZ_16K
@@ -156,6 +164,7 @@ struct codec_h264 {
 	bool       multi_pic_started;
 	bool       multi_done_pending;
 	bool       multi_done_error;
+	bool       multi_done_nodst;	/* recover: stalled before a CAPTURE was picked */
 	struct h264_slice_refs multi_slice_refs;
 	struct h264_slice_refs multi_request_picture;
 	bool multi_geometry_valid;
@@ -641,22 +650,27 @@ static int codec_h264_multi_write_ref_lists(struct amvdec_session *sess)
 		const struct h264_slice_refs *sr = &h264->multi_slice_refs;
 		u32 max_pic_num = 1u << (h264->multi_sps.log2_max_frame_num_minus4 + 4);
 
-		int ret = 0;
+		int ret0 = 0, ret1 = 0;
 
+		/*
+		 * After a seek (or a broken stream) a modification may name a
+		 * picture that is not in the DPB. The helper leaves the list
+		 * unchanged on error, so keep the initial list and decode on
+		 * (concealment, as libavcodec does) instead of aborting the
+		 * whole session.
+		 */
 		if (sr->n_mod[0])
-			ret = h264_refs_modify(l0, &n0, refs, n, sr, 0,
-					       max_pic_num);
-		if (!ret && sr->n_mod[1])
-			ret = h264_refs_modify(l1, &n1, refs, n, sr, 1,
-					       max_pic_num);
-		if (ret) {
-			dev_err_ratelimited(core->dev_dec,
-					    "h264 multi: invalid reference-list modification frame_num=%u active=%u/%u mods=%u/%u\n",
+			ret0 = h264_refs_modify(l0, &n0, refs, n, sr, 0,
+						max_pic_num);
+		if (sr->n_mod[1])
+			ret1 = h264_refs_modify(l1, &n1, refs, n, sr, 1,
+						max_pic_num);
+		if (ret0 || ret1)
+			dev_warn_ratelimited(core->dev_dec,
+					     "h264 multi: reference-list modification ignored (missing ref) frame_num=%u active=%u/%u mods=%u/%u err=%d/%d\n",
 				sr->frame_num, sr->num_ref_idx_active[0],
 				sr->num_ref_idx_active[1], sr->n_mod[0],
-				sr->n_mod[1]);
-			return ret;
-		}
+				sr->n_mod[1], ret0, ret1);
 		if (sr->num_ref_idx_active[0] && n0 > sr->num_ref_idx_active[0])
 			n0 = sr->num_ref_idx_active[0];
 		if (is_b && sr->num_ref_idx_active[1] &&
@@ -1882,10 +1896,19 @@ static irqreturn_t codec_h264_threaded_isr(struct amvdec_session *sess)
 				u32 h = h264->multi_sps.pic_height_in_map_units_minus1 + 1;
 
 				if (!h264->multi_src_vbuf || !h264->multi_pic_started ||
-				    !h264->multi_slice_count ||
-				    (mby_mbx & 255) != h - 1 || ((mby_mbx >> 8) & 255) != w - 1) {
+				    !h264->multi_slice_count) {
 					codec_h264_multi_abort(sess);
 					return IRQ_HANDLED;
+				}
+				if ((mby_mbx & 255) != h - 1 || ((mby_mbx >> 8) & 255) != w - 1) {
+					if (!h264_recover) {
+						codec_h264_multi_abort(sess);
+						return IRQ_HANDLED;
+					}
+					dev_warn_ratelimited(core->dev_dec,
+							     "h264 recover: incomplete field mby_mbx=%#x (%ux%u MB), continuing\n",
+							     mby_mbx, w, h);
+					codec_h264_multi_stop_processor(sess, "field");
 				}
 				if (!codec_h264_multi_field_advance(h264, 0, 2)) {
 					codec_h264_multi_abort(sess);
@@ -1902,9 +1925,17 @@ static irqreturn_t codec_h264_threaded_isr(struct amvdec_session *sess)
 				u32 unused_len;
 
 				if (h264_find_first_slice(remaining, size, &unused_len)) {
-					dev_err_ratelimited(core->dev_dec, "h264 multi: picture done with unconsumed slices\n");
-					codec_h264_multi_abort(sess);
-					return IRQ_HANDLED;
+					dev_err_ratelimited(core->dev_dec, "h264 multi: picture done with unconsumed slices (mby_mbx=%#x, recover=%d)\n",
+							    mby_mbx, h264_recover);
+					if (!h264_recover) {
+						codec_h264_multi_abort(sess);
+						return IRQ_HANDLED;
+					}
+					/* Frame: return as error. Field: hand over partially (the field pair shares one CAPTURE). */
+					if (!h264->multi_field_picture)
+						h264->multi_done_error = true;
+					else
+						codec_h264_multi_stop_processor(sess, "field");
 				}
 			}
 			if (h264->multi_pic_started) {
@@ -1917,6 +1948,13 @@ static irqreturn_t codec_h264_threaded_isr(struct amvdec_session *sess)
 			dev_err_ratelimited(core->dev_dec, "h264 field: unexpected status=%#x phase=%u\n",
 					    status, READ_ONCE(h264->multi_field_phase));
 			codec_h264_multi_abort(sess);
+		} else if (h264_recover && status >= 0x20 && status <= 0x23 &&
+			   h264->multi_src_vbuf && !h264->multi_done_pending) {
+			/* 0x20 DECODE_BUFEMPTY, 0x21 DECODE_TIMEOUT, 0x22 SEARCH_BUFEMPTY, 0x23 DECODE_OVER_SIZE */
+			codec_h264_multi_stop_processor(sess, "status");
+			codec_h264_multi_fail_picture(sess, "firmware error status");
+			dev_warn_ratelimited(core->dev_dec, "h264 recover: status=%#x\n", status);
+			schedule_work(&sess->esparser_queue_work);
 		}
 		return IRQ_HANDLED;
 	}
@@ -1972,18 +2010,30 @@ void meson_amvdec_codec_h264_multi_finish_picture(struct amvdec_session *sess)
 	struct codec_h264 *h264 = sess->priv;
 	struct amvdec_core *core = sess->core;
 	struct vb2_v4l2_buffer *dst;
-	bool abort_session;
+	bool abort_session, recover, nodst;
 
 	if (!h264 || !h264->multi_done_pending)
 		return;
 	h264->multi_done_pending = false;
-	abort_session = h264->multi_done_error;
+	recover = h264->multi_done_error && h264_recover && !h264->multi_field_picture;
+	abort_session = h264->multi_done_error && !recover;
+	if (recover) {
+		/* The firmware stopped mid-picture: halt it; the next picture restarts it from scratch. */
+		codec_h264_multi_stop_processor(sess, "recover");
+		dev_warn_ratelimited(core->dev_dec, "h264 recover: damaged picture fw_idx=%u, continuing (mode %d)\n",
+				     h264->multi_done_fw_idx, h264_recover);
+		if (h264_recover == 2 && !h264->multi_done_nodst)
+			h264->multi_done_error = false;	/* partial picture is returned as a normal one */
+	}
 	if (h264->multi_done_error)
 		dev_warn_ratelimited(core->dev_dec,
 				     "h264 multi: completing incomplete picture as an error\n");
 
-	dst = v4l2_m2m_dst_buf_remove_by_idx(sess->m2m_ctx,
+	nodst = h264->multi_done_nodst;
+	dst = nodst ? (h264->multi_field_picture ? NULL : v4l2_m2m_dst_buf_remove(sess->m2m_ctx)) :
+	      v4l2_m2m_dst_buf_remove_by_idx(sess->m2m_ctx,
 					     sess->fw_idx_to_vb2_idx[h264->multi_done_fw_idx]);
+	h264->multi_done_nodst = false;
 	if (h264->multi_field_picture &&
 	    !codec_h264_multi_field_claim(h264, dst && h264->multi_src_vbuf)) {
 		dev_err_ratelimited(core->dev_dec, "h264 field: aborted or lost completion buffer\n");
@@ -2000,7 +2050,7 @@ void meson_amvdec_codec_h264_multi_finish_picture(struct amvdec_session *sess)
 		v4l2_m2m_job_finish(sess->m2m_dev, sess->m2m_ctx);
 		return;
 	}
-	if (dst && h264->multi_src_vbuf && !h264->multi_done_error &&
+	if (dst && h264->multi_src_vbuf && (!h264->multi_done_error || recover) && !nodst &&
 	    !h264->multi_field_picture &&
 	    h264->multi_done_fw_idx < ARRAY_SIZE(h264->multi_field_slots)) {
 		struct h264_field_surface *surface =
@@ -2076,7 +2126,7 @@ void meson_amvdec_codec_h264_multi_finish_picture(struct amvdec_session *sess)
 	if (h264->multi_src_vbuf) {
 		h264->multi_slice_data = NULL;
 		meson_amvdec_src_buf_done(sess, h264->multi_src_vbuf,
-				    h264->multi_done_error ? VB2_BUF_STATE_ERROR :
+				    (h264->multi_done_error && !recover) ? VB2_BUF_STATE_ERROR :
 				    VB2_BUF_STATE_DONE);
 		h264->multi_src_vbuf = NULL;
 		atomic_dec(&sess->esparser_queued_bufs);
@@ -2335,7 +2385,49 @@ int meson_amvdec_codec_h264_multi_feed_buffer(struct amvdec_session *sess,
  * H.264 uses multi-instance firmware with direct OUTPUT input. Keep the
  * processors halted until the first request supplies input and context.
  */
+/* Mark the current frame picture as failed; the feed worker completes it. Firmware must be halted. */
+static void codec_h264_multi_fail_picture(struct amvdec_session *sess, const char *why)
+{
+	struct codec_h264 *h264 = sess->priv;
+	bool nodst = !h264->multi_pic_started;
+
+	h264->multi_done_error = true;
+	h264->multi_done_nodst = nodst;
+	if (!nodst) {
+		h264->multi_pic_started = false;
+		h264->multi_done_fw_idx = h264->multi_pic_fw_idx;
+	}
+	h264->multi_done_pending = true;
+	dev_warn_ratelimited(sess->core->dev_dec, "h264 recover: %s, picture %s, continuing\n", why,
+			     nodst ? "had no CAPTURE yet" : "returned as error");
+}
+
+/*
+ * Called by the job watchdog (amvdec.c) under sess->lock when the firmware stays
+ * silent too long. Returns true when the stall was handled.
+ */
+static bool codec_h264_job_timeout(struct amvdec_session *sess)
+{
+	struct codec_h264 *h264 = sess->priv;
+	struct amvdec_core *core = sess->core;
+
+	if (!h264_recover || !h264 || !h264->multi_hw_started ||
+	    h264->multi_done_pending || !h264->multi_src_vbuf)
+		return false;
+	if (h264->multi_field_picture) {
+		dev_warn_ratelimited(core->dev_dec, "h264 recover: stall on a field picture - not recovered\n");
+		return false;
+	}
+	codec_h264_multi_stop_processor(sess, "watchdog");
+	synchronize_irq(core->irq);
+	if (h264->multi_done_pending)	/* the interrupt arrived after all */
+		return false;
+	codec_h264_multi_fail_picture(sess, "firmware stalled");
+	return true;
+}
+
 struct amvdec_codec_ops meson_amvdec_codec_h264_multi_ops = {
+	.job_timeout = codec_h264_job_timeout,
 	.start = codec_h264_start,
 	.stop = codec_h264_stop,
 	.pre_stop = codec_h264_pre_stop,
